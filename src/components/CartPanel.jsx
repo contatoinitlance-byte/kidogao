@@ -1,6 +1,6 @@
 import { Minus, Plus } from 'lucide-react'
 import { brl } from '../data/menu.js'
-export default function CartPanel({ cart, onChange, onMenu }) {
+export default function CartPanel({ cart, onChange, onMenu, onCheckout }) {
   const items = Object.values(cart)
   const total = items.reduce((s, i) => s + i.product.price * i.qty, 0)
   return (
@@ -27,7 +27,7 @@ export default function CartPanel({ cart, onChange, onMenu }) {
               ))}
             </ul>
             <p className="total">Total <b>{brl(total)}</b></p>
-            <button className="btn btn--yellow btn--block" onClick={() => alert('Pedido finalizado! Obrigado por escolher o Kidogão.')}>Finalizar pedido</button>
+            <button className="btn btn--yellow btn--block" onClick={onCheckout}>Finalizar pedido</button>
           </>
         )}
       </div>
