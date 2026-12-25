@@ -4,9 +4,14 @@
     "version": "1.0.0",
     "type": "module",
     "scripts": {
-        "dev": "vite",
+        "dev": "node --env-file-if-exists=.env server/index.js",
         "build": "node ./node_modules/vite/bin/vite.js build",
-        "preview": "vite preview"
+        "start": "node --env-file-if-exists=.env server/index.js --production",
+        "preview": "node --env-file-if-exists=.env server/index.js --production",
+        "test": "node --test"
+    },
+    "engines": {
+        "node": ">=22.13"
     },
     "dependencies": {
         "lucide-react": "^0.453.0",
