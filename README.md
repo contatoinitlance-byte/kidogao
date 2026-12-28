@@ -31,7 +31,7 @@ O Supabase é o armazenamento compartilhado de contas, sessões, produtos, pedid
 
 ### Deploy na Vercel
 
-A pasta `api/` publica as rotas do backend como uma Vercel Function. Configure as variáveis `ADMIN_LOGIN`, `ADMIN_PASSWORD`, `COURIER_LOGIN`, `COURIER_PASSWORD`, `SESSION_SECRET`, `SUPABASE_URL` e `SUPABASE_SERVICE_ROLE_KEY` no projeto da Vercel para os ambientes usados. Use `SESSION_SECRET` com pelo menos 32 caracteres e mantenha a chave do Supabase somente nas variáveis do servidor. Faça um novo deploy após salvar as variáveis e confirme que o schema de `supabase/schema.sql` já foi aplicado ao projeto Supabase.
+A pasta `api/` publica as rotas do backend em uma Vercel Function; `vercel.json` encaminha também as rotas aninhadas, como `/api/customer/orders`, para essa função. Configure as variáveis `ADMIN_LOGIN`, `ADMIN_PASSWORD`, `COURIER_LOGIN`, `COURIER_PASSWORD`, `SESSION_SECRET`, `SUPABASE_URL` e `SUPABASE_SERVICE_ROLE_KEY` no projeto da Vercel para os ambientes usados. Use `SESSION_SECRET` com pelo menos 32 caracteres e mantenha a chave do Supabase somente nas variáveis do servidor. Faça um novo deploy após salvar as variáveis e confirme que o schema de `supabase/schema.sql` já foi aplicado ao projeto Supabase.
 
 ## Fluxos
 

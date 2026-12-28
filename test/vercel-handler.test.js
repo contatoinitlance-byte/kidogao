@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
-import { createVercelHandler } from '../api/[...path].js'
+import { createVercelHandler } from '../server/vercel-handler.js'
 
 test('Vercel handler waits until the application finishes its response', async () => {
   const server = new EventEmitter()
