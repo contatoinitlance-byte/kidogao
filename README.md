@@ -27,7 +27,7 @@ npm run build
 npm start
 ```
 
-O Supabase é o armazenamento compartilhado de contas, sessões, produtos, pedidos, pagamentos e históricos. Os produtos iniciais são carregados uma vez a partir de `src/data/catalog.js`; depois, a equipe pode adicionar e remover produtos na aba Produtos do painel. Configure `BUSINESS_TIME_ZONE` para o fuso usado nos relatórios.
+O Supabase é o armazenamento compartilhado de contas, sessões, produtos, pedidos, pagamentos e históricos. Os produtos iniciais são carregados uma vez a partir de `server/catalog.js`; depois, a equipe pode adicionar e remover produtos na aba Produtos do painel. Configure `BUSINESS_TIME_ZONE` para o fuso usado nos relatórios.
 
 ### Deploy na Vercel
 
