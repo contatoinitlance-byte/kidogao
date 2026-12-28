@@ -29,6 +29,10 @@ npm start
 
 O Supabase é o armazenamento compartilhado de contas, sessões, produtos, pedidos, pagamentos e históricos. Os produtos iniciais são carregados uma vez a partir de `src/data/catalog.js`; depois, a equipe pode adicionar e remover produtos na aba Produtos do painel. Configure `BUSINESS_TIME_ZONE` para o fuso usado nos relatórios.
 
+### Deploy na Vercel
+
+A pasta `api/` publica as rotas do backend como uma Vercel Function. Configure as variáveis `ADMIN_LOGIN`, `ADMIN_PASSWORD`, `COURIER_LOGIN`, `COURIER_PASSWORD`, `SESSION_SECRET`, `SUPABASE_URL` e `SUPABASE_SERVICE_ROLE_KEY` no projeto da Vercel para os ambientes usados. Use `SESSION_SECRET` com pelo menos 32 caracteres e mantenha a chave do Supabase somente nas variáveis do servidor. Faça um novo deploy após salvar as variáveis e confirme que o schema de `supabase/schema.sql` já foi aplicado ao projeto Supabase.
+
 ## Fluxos
 
 - Visitantes podem consultar o cardápio sem entrar. Para adicionar itens ao carrinho ou concluir um pedido, precisam criar uma conta com nome, e-mail e senha de ao menos 12 caracteres, confirmar o e-mail e entrar. Se necessário, podem solicitar o reenvio do link de confirmação. O identificador interno `kidogao@acesso` continua sendo aceito no login da equipe e não é tratado como e-mail de cliente.

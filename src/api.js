@@ -5,11 +5,14 @@ export async function api(path, options = {}) {
     headers: options.body ? { 'Content-Type': 'application/json' } : undefined,
     body: options.body ? JSON.stringify(options.body) : undefined,
   })
+  const responseText = await response.text()
   let result
   try {
-    result = await response.json()
+    result = responseText ? JSON.parse(responseText) : {}
   } catch {
-    throw new Error('O servidor retornou uma resposta inválida.')
+    throw new Error(
+      `A API não retornou JSON (HTTP ${response.status}). Verifique se o servidor Node está ativo e se a rota ${path} está encaminhada para ele.`,
+    )
   }
   if (!response.ok) {
     const error = new Error(result.error || 'Não foi possível concluir a solicitação.')

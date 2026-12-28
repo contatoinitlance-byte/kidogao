@@ -80,6 +80,17 @@ function parseCookie(req, name) {
 }
 
 function readJson(req) {
+  if (req.body !== undefined) {
+    if (typeof req.body === 'string') {
+      try {
+        return Promise.resolve(JSON.parse(req.body))
+      } catch {
+        return Promise.reject(new HttpError(400, 'Formato JSON inválido.'))
+      }
+    }
+    return Promise.resolve(req.body)
+  }
+
   return new Promise((resolveBody, reject) => {
     let body = ''
     req.on('data', (chunk) => {
