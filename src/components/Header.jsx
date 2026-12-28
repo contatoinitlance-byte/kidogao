@@ -1,8 +1,8 @@
 import { useState } from 'react'
-import { ShoppingCart, Menu, X } from 'lucide-react'
+import { ShoppingCart, Menu, X, CircleUserRound } from 'lucide-react'
 import Logo from './Logo.jsx'
 
-export default function Header({ count, onHome, onMenu, onCart }) {
+export default function Header({ count, user, onHome, onMenu, onCart, onAccount }) {
   const [open, setOpen] = useState(false)
   const links = [
     ['Início', onHome],
@@ -18,6 +18,9 @@ export default function Header({ count, onHome, onMenu, onCart }) {
           {links.map(([text, action]) => <button key={text} onClick={() => { action(); setOpen(false) }}>{text}</button>)}
         </nav>
         <div className="header__actions">
+          <button className="account-icon" onClick={onAccount} aria-label={user?.role === 'customer' ? 'Minha conta' : 'Entrar ou criar conta'}>
+            <CircleUserRound size={30} strokeWidth={1.8} />
+          </button>
           <button onClick={onCart} className="cart-icon" aria-label={`Carrinho com ${count} itens`}>
             <ShoppingCart size={34} strokeWidth={1.8} />
             <span className="badge">{count}</span>

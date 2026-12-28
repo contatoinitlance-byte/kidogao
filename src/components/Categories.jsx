@@ -1,4 +1,3 @@
-import * as Icons from 'lucide-react'
 import { ChevronRight, ChevronLeft } from 'lucide-react'
 import { categories } from '../data/menu.js'
 import SectionTitle from './SectionTitle.jsx'
@@ -13,7 +12,7 @@ export default function Categories({ onSelect }) {
           <span className="arrow arrow--l" aria-hidden="true"><ChevronLeft /></span>
           <div className="cats__track">
             {categories.map((c) => {
-              const Icon = Icons[c.icon]
+              const Icon = c.icon
               return (
                 <button key={c.id} className="card" onClick={() => go(c)}>
                   <img src={c.img} alt={c.label} loading="lazy" />

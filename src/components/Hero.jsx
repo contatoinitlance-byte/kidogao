@@ -1,5 +1,5 @@
-import { UtensilsCrossed, ChevronRight, LogIn } from 'lucide-react'
-import pizzaHero from '../images/pizza-hero.png'
+import { UtensilsCrossed, ChevronRight, CircleUserRound } from 'lucide-react'
+import pizzaHero from '../images/pizza-hero.webp'
 
 export default function Hero({ onMenu, onLogin }) {
   return (
@@ -12,7 +12,7 @@ export default function Hero({ onMenu, onLogin }) {
           <h1 className="script hero__title">Kidogão!<i /></h1>
           <p className="hero__desc">Sabor incrível, qualidade sempre e o <b>melhor lanche</b> para você!</p>
           <div className="hero__actions">
-            <button onClick={onLogin} className="btn btn--login"><LogIn size={18} /> Fazer login</button>
+            <button onClick={onLogin} className="btn btn--login"><CircleUserRound size={18} /> Entrar ou cadastrar</button>
             <button onClick={onMenu} className="btn btn--yellow"><UtensilsCrossed size={26} /> Ver cardápio <ChevronRight size={22} /></button>
           </div>
         </div>

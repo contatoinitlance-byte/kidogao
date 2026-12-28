@@ -65,10 +65,9 @@ export default function CourierDashboard({ user, onLogout }) {
               {order.status === 'out_for_delivery' && (
                 <button className="btn btn--yellow" disabled={busy === order.id} onClick={() => update(order, 'status', { status: 'completed' })}>Marcar como entregue</button>
               )}
-              {order.paymentStatus === 'pending' && order.courierPaymentAuthorized && order.status === 'out_for_delivery' && (
+              {order.paymentStatus === 'pending' && order.status === 'out_for_delivery' && (
                 <button className="btn btn--soft" disabled={busy === order.id} onClick={() => update(order, 'payment', {})}>Confirmar recebimento</button>
               )}
-              {order.paymentStatus === 'pending' && !order.courierPaymentAuthorized && <small>A cobrança deve ser confirmada pela equipe.</small>}
             </div>
           </OrderDetails>
         ))}

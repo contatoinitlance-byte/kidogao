@@ -10,10 +10,9 @@ const paymentOptions = [
   ['debit', 'Cartão de débito'],
 ]
 
-export default function CheckoutScreen({ cart, onChange, onBack, onPlaced }) {
+export default function CheckoutScreen({ cart, user, onChange, onBack, onPlaced }) {
   const [fulfillment, setFulfillment] = useState('pickup')
   const [paymentMethod, setPaymentMethod] = useState('cash')
-  const [customerName, setCustomerName] = useState('')
   const [customerPhone, setCustomerPhone] = useState('')
   const [address, setAddress] = useState({ street: '', number: '', neighborhood: '', complement: '', reference: '' })
   const [submitting, setSubmitting] = useState(false)
@@ -29,7 +28,6 @@ export default function CheckoutScreen({ cart, onChange, onBack, onPlaced }) {
       const result = await api('/api/orders', {
         method: 'POST',
         body: {
-          customerName,
           customerPhone,
           fulfillment,
           paymentMethod,
@@ -82,9 +80,11 @@ export default function CheckoutScreen({ cart, onChange, onBack, onPlaced }) {
 
         <section className="checkout__card" aria-labelledby="checkout-details-title">
           <h2 id="checkout-details-title">Seus dados</h2>
+          <div className="checkout__customer-profile">
+            <strong>{user?.name}</strong>
+            <span>{user?.email}</span>
+          </div>
           <div className="checkout__fields">
-            <label htmlFor="customer-name">Nome completo</label>
-            <input id="customer-name" autoComplete="name" maxLength="100" required value={customerName} onChange={(event) => setCustomerName(event.target.value)} />
             <label htmlFor="customer-phone">Telefone para contato</label>
             <input id="customer-phone" type="tel" autoComplete="tel" maxLength="30" required value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} />
           </div>

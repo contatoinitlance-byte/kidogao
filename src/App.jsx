@@ -9,7 +9,8 @@ import CartCta from './components/CartCta.jsx'
 import CartPanel from './components/CartPanel.jsx'
 import MenuScreen from './components/MenuScreen.jsx'
 import CheckoutScreen from './components/CheckoutScreen.jsx'
-import LoginScreen from './components/LoginScreen.jsx'
+import CustomerAuthScreen from './components/CustomerAuthScreen.jsx'
+import CustomerDashboard from './components/CustomerDashboard.jsx'
 import AdminDashboard from './components/AdminDashboard.jsx'
 import CourierDashboard from './components/CourierDashboard.jsx'
 import OrderConfirmation from './components/OrderConfirmation.jsx'
@@ -19,23 +20,40 @@ export default function App() {
   const [screen, setScreen] = useState('home')
   const [user, setUser] = useState(null)
   const [lastOrder, setLastOrder] = useState(null)
+  const [pendingProduct, setPendingProduct] = useState(null)
+  const [afterAuth, setAfterAuth] = useState('account')
   const [sessionError, setSessionError] = useState('')
   const [activeCategory, setActiveCategory] = useState('lanches')
   const count = Object.values(cart).reduce((s, i) => s + i.qty, 0)
   useEffect(() => {
+    const url = new URL(window.location.href)
+    const hashParams = new URLSearchParams(url.hash.slice(1))
+    if (hashParams.has('access_token') || hashParams.has('refresh_token') || url.searchParams.has('code')) {
+      url.hash = ''
+      url.searchParams.delete('code')
+      window.history.replaceState({}, '', `${url.pathname}${url.search}`)
+    }
     let active = true
     api('/api/session')
       .then(({ user: restoredUser }) => {
         if (!active || !restoredUser) return
         setUser(restoredUser)
-        setScreen(restoredUser.role === 'admin' ? 'admin' : 'courier')
+        setScreen(restoredUser.role === 'admin' ? 'admin' : restoredUser.role === 'courier' ? 'courier' : 'account')
       })
       .catch((error) => {
         if (active) setSessionError(error.message)
       })
     return () => { active = false }
   }, [])
-  const add = (p) => setCart((c) => ({ ...c, [p.id]: { product: p, qty: (c[p.id]?.qty || 0) + 1 } }))
+  const add = (p) => {
+    if (user?.role !== 'customer') {
+      setPendingProduct(p)
+      setAfterAuth('menu')
+      setScreen('customerAuth')
+      return
+    }
+    setCart((c) => ({ ...c, [p.id]: { product: p, qty: (c[p.id]?.qty || 0) + 1 } }))
+  }
   const change = (id, d) => setCart((c) => {
     const qty = (c[id]?.qty || 0) + d
     const n = { ...c }
@@ -48,15 +66,31 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
   const openCart = () => {
+    if (user?.role !== 'customer') {
+      setAfterAuth('cart')
+      setScreen('customerAuth')
+      return
+    }
     setScreen('cart')
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
   const openCheckout = () => {
+    if (user?.role !== 'customer') {
+      setAfterAuth('checkout')
+      setScreen('customerAuth')
+      return
+    }
     setScreen('checkout')
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
   const openLogin = () => {
-    setScreen('login')
+    setAfterAuth('account')
+    setScreen('customerAuth')
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+  const openAccount = () => {
+    setAfterAuth('account')
+    setScreen(user?.role === 'customer' ? 'account' : 'customerAuth')
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
   const goHome = () => {
@@ -65,12 +99,28 @@ export default function App() {
   }
   const handleAuthenticated = (authenticatedUser) => {
     setUser(authenticatedUser)
-    setScreen(authenticatedUser.role === 'admin' ? 'admin' : 'courier')
+    if (authenticatedUser.role === 'admin') {
+      setScreen('admin')
+    } else if (authenticatedUser.role === 'courier') {
+      setScreen('courier')
+    } else {
+      if (pendingProduct) {
+        setCart((current) => ({
+          ...current,
+          [pendingProduct.id]: { product: pendingProduct, qty: (current[pendingProduct.id]?.qty || 0) + 1 },
+        }))
+        setPendingProduct(null)
+      }
+      setScreen(afterAuth)
+      setAfterAuth('account')
+    }
   }
   const handleLogout = async () => {
     try {
       await api('/api/session', { method: 'DELETE' })
       setUser(null)
+      setCart({})
+      setPendingProduct(null)
       goHome()
     } catch (error) {
       setSessionError(error.message)
@@ -88,7 +138,7 @@ export default function App() {
 
   return (
     <>
-      {screen !== 'confirmation' && <Header count={count} onHome={goHome} onMenu={() => openMenu()} onCart={openCart} />}
+      {screen !== 'confirmation' && <Header count={count} user={user} onHome={goHome} onMenu={() => openMenu()} onCart={openCart} onAccount={openAccount} />}
       <main>
         {sessionError && <p className="app-error container" role="alert">{sessionError}</p>}
         {screen === 'home' && (
@@ -110,9 +160,15 @@ export default function App() {
           />
         )}
         {screen === 'cart' && <CartPanel cart={cart} onChange={change} onMenu={() => openMenu()} onCheckout={openCheckout} />}
-        {screen === 'checkout' && <CheckoutScreen cart={cart} onChange={change} onBack={openCart} onPlaced={handleOrderPlaced} />}
-        {screen === 'login' && <LoginScreen onBack={goHome} onAuthenticated={handleAuthenticated} />}
-        {screen === 'confirmation' && lastOrder && <OrderConfirmation order={lastOrder} onHome={goHome} />}
+        {screen === 'checkout' && <CheckoutScreen cart={cart} user={user} onChange={change} onBack={openCart} onPlaced={handleOrderPlaced} />}
+        {screen === 'customerAuth' && (
+          <CustomerAuthScreen
+            onBack={() => { setPendingProduct(null); goHome() }}
+            onAuthenticated={handleAuthenticated}
+          />
+        )}
+        {screen === 'account' && user?.role === 'customer' && <CustomerDashboard user={user} onLogout={handleLogout} onMenu={() => openMenu()} />}
+        {screen === 'confirmation' && lastOrder && <OrderConfirmation order={lastOrder} onHome={goHome} onTrack={openAccount} />}
       </main>
     </>
   )

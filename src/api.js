@@ -11,6 +11,11 @@ export async function api(path, options = {}) {
   } catch {
     throw new Error('O servidor retornou uma resposta inválida.')
   }
-  if (!response.ok) throw new Error(result.error || 'Não foi possível concluir a solicitação.')
+  if (!response.ok) {
+    const error = new Error(result.error || 'Não foi possível concluir a solicitação.')
+    error.status = response.status
+    error.code = result.code
+    throw error
+  }
   return result
 }

@@ -8,6 +8,7 @@ const tabs = [
   ['pending', 'Pendentes'],
   ['paid', 'Pagos'],
   ['history', 'Concluídos'],
+  ['products', 'Produtos'],
   ['reports', 'Relatórios'],
   ['couriers', 'Entregadores'],
   ['security', 'Segurança'],
@@ -136,9 +137,14 @@ export default function AdminDashboard({ user, onLogout }) {
   const [tab, setTab] = useState('pending')
   const [orders, setOrders] = useState([])
   const [couriers, setCouriers] = useState([])
+  const [catalogProducts, setCatalogProducts] = useState([])
   const [report, setReport] = useState(null)
   const [period, setPeriod] = useState('day')
   const [date, setDate] = useState(today)
+  const [productName, setProductName] = useState('')
+  const [productDescription, setProductDescription] = useState('')
+  const [productCategory, setProductCategory] = useState('lanches')
+  const [productPrice, setProductPrice] = useState('')
   const [courierUsername, setCourierUsername] = useState('')
   const [courierPassword, setCourierPassword] = useState('')
   const [currentPassword, setCurrentPassword] = useState('')
@@ -155,6 +161,9 @@ export default function AdminDashboard({ user, onLogout }) {
         const queryDate = period === 'month' ? `${date.slice(0, 7)}-01` : date
         const result = await api(`/api/admin/reports?period=${period}&date=${queryDate}`)
         setReport(result)
+      } else if (tab === 'products') {
+        const result = await api('/api/admin/products')
+        setCatalogProducts(result.products)
       } else {
         const [orderResult, courierResult] = await Promise.all([
           api('/api/admin/orders'),
@@ -204,6 +213,50 @@ export default function AdminDashboard({ user, onLogout }) {
       setCourierPassword('')
       await refresh()
       setNotice('Entregador cadastrado.')
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const createProduct = async (event) => {
+    event.preventDefault()
+    setBusy('product')
+    setError('')
+    setNotice('')
+    try {
+      await api('/api/admin/products', {
+        method: 'POST',
+        body: {
+          name: productName,
+          description: productDescription,
+          category: productCategory,
+          price: Number(productPrice.replace(',', '.')),
+        },
+      })
+      setProductName('')
+      setProductDescription('')
+      setProductCategory('lanches')
+      setProductPrice('')
+      await refresh()
+      setNotice('Produto cadastrado no cardápio.')
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const removeProduct = async (product) => {
+    if (!window.confirm(`Remover ${product.name} do cardápio?`)) return
+    setBusy(`product-${product.id}`)
+    setError('')
+    setNotice('')
+    try {
+      await api(`/api/admin/products/${encodeURIComponent(product.id)}`, { method: 'DELETE' })
+      await refresh()
+      setNotice(`${product.name} foi removido do cardápio.`)
     } catch (requestError) {
       setError(requestError.message)
     } finally {
@@ -284,20 +337,11 @@ export default function AdminDashboard({ user, onLogout }) {
                       <label htmlFor={`courier-${order.id}`}>Entregador</label>
                       <select id={`courier-${order.id}`} value={order.assignedCourierId || ''} onChange={(event) => updateOrder(order, 'courier', {
                         assignedCourierId: event.target.value || null,
-                        courierPaymentAuthorized: event.target.value ? order.courierPaymentAuthorized : false,
                       })}>
                         <option value="">Sem entregador</option>
                         {couriers.map((courier) => <option key={courier.id} value={courier.id}>{courier.username}</option>)}
                       </select>
-                      {order.assignedCourierId && (
-                        <label className="staff-order__authorization">
-                          <input type="checkbox" checked={order.courierPaymentAuthorized} onChange={(event) => updateOrder(order, 'courier', {
-                            assignedCourierId: order.assignedCourierId,
-                            courierPaymentAuthorized: event.target.checked,
-                          })} />
-                          Autorizar recebimento do pagamento pelo entregador
-                        </label>
-                      )}
+                      {order.assignedCourierId && <small>O entregador poderá confirmar o pagamento durante a rota.</small>}
                     </div>
                   )}
                   {order.paymentHistory?.length > 0 && (
@@ -309,6 +353,50 @@ export default function AdminDashboard({ user, onLogout }) {
                 </div>
               </OrderDetails>
             )) : <p className="staff-empty">Nenhum pedido nesta área.</p>}
+          </section>
+        )}
+
+        {tab === 'products' && !loading && (
+          <section className="staff-orders">
+            <header><div><span className="checkout__eyebrow">CARDÁPIO</span><h1 className="script">Produtos</h1></div><strong>{catalogProducts.length} ativos</strong></header>
+            <form className="courier-form product-form" onSubmit={createProduct}>
+              <h2>Cadastrar um produto</h2>
+              <label htmlFor="product-name">Nome do lanche ou produto</label>
+              <input id="product-name" required maxLength="100" value={productName} onChange={(event) => setProductName(event.target.value)} />
+              <label htmlFor="product-description">Descrição (opcional)</label>
+              <textarea id="product-description" rows="3" maxLength="300" value={productDescription} onChange={(event) => setProductDescription(event.target.value)} />
+              <label htmlFor="product-category">Categoria</label>
+              <select id="product-category" required value={productCategory} onChange={(event) => setProductCategory(event.target.value)}>
+                <option value="lanches">Lanches</option>
+                <option value="pizzas">Pizzas</option>
+                <option value="bebidas">Bebidas</option>
+              </select>
+              <label htmlFor="product-price">Preço (R$)</label>
+              <input id="product-price" type="number" inputMode="decimal" min="0.01" max="10000" step="0.01" required value={productPrice} onChange={(event) => setProductPrice(event.target.value)} />
+              <button className="btn btn--yellow" disabled={busy === 'product'}>{busy === 'product' ? 'Salvando…' : 'Adicionar ao cardápio'}</button>
+            </form>
+            <div className="product-admin-list">
+              {catalogProducts.map((product) => (
+                <article className="product-admin-card" key={product.id}>
+                  <div>
+                    <span className="product-admin-card__category">{({ lanches: 'Lanche', pizzas: 'Pizza', bebidas: 'Bebida' })[product.category]}</span>
+                    <h2>{product.name}</h2>
+                    {product.description && <p>{product.description}</p>}
+                    <strong>{brl(product.price)}</strong>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn--danger"
+                    disabled={busy === `product-${product.id}`}
+                    onClick={() => removeProduct(product)}
+                    aria-label={`Remover ${product.name} do cardápio`}
+                  >
+                    {busy === `product-${product.id}` ? 'Removendo…' : 'Remover'}
+                  </button>
+                </article>
+              ))}
+              {!catalogProducts.length && <p className="staff-empty">Ainda não há produtos ativos no cardápio.</p>}
+            </div>
           </section>
         )}
 

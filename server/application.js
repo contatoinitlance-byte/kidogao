@@ -2,16 +2,29 @@ import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
 import { extname, resolve, sep } from 'node:path'
 import { createServer as createHttpServer } from 'node:http'
-import { productById } from '../src/data/catalog.js'
+import { createClient } from '@supabase/supabase-js'
+import { products as initialCatalog } from '../src/data/catalog.js'
 import { openDatabase } from './database.js'
 import { hashPassword, hashToken, verifyPassword } from './security.js'
+import { createSqliteStore, createSupabaseStore } from './store.js'
 
 const SESSION_COOKIE = 'kidogao_session'
+const CUSTOMER_SESSION_COOKIE = 'kidogao_customer_session'
 const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000
 const LOGIN_WINDOW_MS = 15 * 60 * 1000
 const LOGIN_MAX_FAILURES = 5
 const NETWORK_MAX_FAILURES = 30
 const paymentMethods = new Set(['cash', 'pix', 'credit', 'debit'])
+const productCategories = new Set(['pizzas', 'lanches', 'bebidas'])
+const initialProducts = Object.entries(initialCatalog).flatMap(([category, products]) => products.map((product) => ({
+  id: product.id,
+  category,
+  name: product.name,
+  description: product.description,
+  price_cents: Math.round(product.price * 100),
+  active: true,
+  created_at: new Date().toISOString(),
+})))
 const statusTransitions = {
   pending: new Set(['preparing', 'cancelled']),
   preparing: new Set(['ready', 'cancelled']),
@@ -21,14 +34,6 @@ const statusTransitions = {
   cancelled: new Set(),
 }
 const paymentLabels = { cash: 'Dinheiro', pix: 'Pix', credit: 'Cartão de crédito', debit: 'Cartão de débito' }
-const statusLabels = {
-  pending: 'Pendente',
-  preparing: 'Em preparação',
-  ready: 'Pronto',
-  out_for_delivery: 'Saiu para entrega',
-  completed: 'Concluído',
-  cancelled: 'Cancelado',
-}
 const MIME_TYPES = {
   '.css': 'text/css; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
@@ -41,14 +46,19 @@ const MIME_TYPES = {
 }
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code) {
     super(message)
     this.status = status
+    this.code = code
   }
 }
 
 function assert(condition, status, message) {
   if (!condition) throw new HttpError(status, message)
+}
+
+function isUniqueConstraint(error) {
+  return error?.code === '23505' || (Number.isInteger(error?.errcode) && (error.errcode & 0xff) === 19)
 }
 
 function cleanText(value, field, { required = false, max = 180 } = {}) {
@@ -99,108 +109,38 @@ function json(res, status, value, headers = {}) {
   res.end(JSON.stringify(value))
 }
 
-function transaction(db, action) {
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    const result = action()
-    db.exec('COMMIT')
-    return result
-  } catch (error) {
-    db.exec('ROLLBACK')
-    throw error
-  }
-}
-
-function createOrderCode(db) {
+function createOrderCode() {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    let suffix = ''
-    for (let index = 0; index < 8; index += 1) suffix += alphabet[randomInt(alphabet.length)]
-    const code = `KDG-${suffix}`
-    if (!db.prepare('SELECT 1 FROM orders WHERE code = ?').get(code)) return code
-  }
-  throw new HttpError(503, 'Não foi possível gerar o código do pedido. Tente novamente.')
-}
-
-function orderRows(db, where = '', params = []) {
-  const rows = db.prepare(`
-    SELECT o.*, u.username AS courier_username, payer.username AS paid_by_username
-    FROM orders o
-    LEFT JOIN users u ON u.id = o.assigned_courier_id
-    LEFT JOIN users payer ON payer.id = o.paid_by
-    ${where}
-    ORDER BY o.created_at DESC
-  `).all(...params)
-  const itemQuery = db.prepare(`
-    SELECT product_id, product_name, unit_price_cents, quantity
-    FROM order_items WHERE order_id = ? ORDER BY id
-  `)
-  const eventQuery = db.prepare(`
-    SELECT e.from_status, e.to_status, u.username AS changed_by, e.created_at
-    FROM order_events e LEFT JOIN users u ON u.id = e.changed_by
-    WHERE e.order_id = ? ORDER BY e.id
-  `)
-  const paymentEventQuery = db.prepare(`
-    SELECT e.from_status, e.to_status, e.payment_method, u.username AS changed_by, e.created_at
-    FROM payment_events e LEFT JOIN users u ON u.id = e.changed_by
-    WHERE e.order_id = ? ORDER BY e.id
-  `)
-  return rows.map((row) => ({
-    id: row.id,
-    code: row.code,
-    customerName: row.customer_name,
-    customerPhone: row.customer_phone,
-    fulfillment: row.fulfillment,
-    address: row.fulfillment === 'delivery' ? {
-      street: row.street,
-      number: row.street_number,
-      neighborhood: row.neighborhood,
-      complement: row.complement,
-      reference: row.reference,
-    } : null,
-    paymentMethod: row.payment_method,
-    paymentMethodLabel: paymentLabels[row.payment_method],
-    paymentStatus: row.payment_status,
-    status: row.status,
-    statusLabel: statusLabels[row.status],
-    totalCents: row.total_cents,
-    assignedCourierId: row.assigned_courier_id,
-    courierUsername: row.courier_username,
-    courierPaymentAuthorized: Boolean(row.courier_payment_authorized),
-    createdAt: row.created_at,
-    paidAt: row.paid_at,
-    paidBy: row.paid_by_username,
-    items: itemQuery.all(row.id).map((item) => ({
-      id: item.product_id,
-      name: item.product_name,
-      unitPriceCents: item.unit_price_cents,
-      quantity: item.quantity,
-    })),
-    history: eventQuery.all(row.id),
-    paymentHistory: paymentEventQuery.all(row.id),
-  }))
+  let suffix = ''
+  for (let index = 0; index < 8; index += 1) suffix += alphabet[randomInt(alphabet.length)]
+  return `KDG-${suffix}`
 }
 
 function safeUser(user) {
-  return { id: user.id, username: user.username, role: user.role }
+  return {
+    id: user.id,
+    username: user.username,
+    role: user.role,
+    ...(user.role === 'customer' ? { name: user.full_name, email: user.email } : {}),
+  }
 }
 
-function validateOrder(body) {
+async function validateOrder(body, accountName, store) {
   assert(body && typeof body === 'object', 400, 'Dados do pedido inválidos.')
-  const customerName = cleanText(body.customerName, 'o nome', { required: true, max: 100 })
   const customerPhone = cleanText(body.customerPhone, 'o telefone', { required: true, max: 30 })
   assert(customerPhone.replace(/\D/g, '').length >= 8, 400, 'Informe um telefone válido.')
   assert(body.fulfillment === 'pickup' || body.fulfillment === 'delivery', 400, 'Escolha retirada ou entrega.')
   assert(paymentMethods.has(body.paymentMethod), 400, 'Escolha uma forma de pagamento válida.')
   assert(Array.isArray(body.items) && body.items.length > 0 && body.items.length <= 30, 400, 'Adicione ao menos um produto.')
 
+  const catalog = new Map((await store.listProducts()).map((product) => [product.id, product]))
   const items = body.items.map((item) => {
     assert(item && typeof item.id === 'string', 400, 'Produto inválido.')
-    const product = productById[item.id]
+    const product = catalog.get(item.id)
     assert(product, 400, 'Um produto do pedido não está disponível.')
     const quantity = Number(item.quantity)
     assert(Number.isInteger(quantity) && quantity >= 1 && quantity <= 30, 400, 'Quantidade inválida.')
-    const unitPriceCents = Math.round(product.price * 100)
+    const unitPriceCents = Number(product.price_cents)
     return {
       id: product.id,
       name: product.name,
@@ -218,13 +158,42 @@ function validateOrder(body) {
   } : { street: '', number: '', neighborhood: '', complement: '', reference: '' }
 
   return {
-    customerName,
+    customerName: accountName,
     customerPhone,
     fulfillment: body.fulfillment,
     paymentMethod: body.paymentMethod,
     address,
     items,
     totalCents: items.reduce((sum, item) => sum + item.lineTotalCents, 0),
+  }
+}
+
+function validateNewProduct(body) {
+  assert(body && typeof body === 'object' && !Array.isArray(body), 400, 'Dados do produto inválidos.')
+  const name = cleanText(body.name, 'o nome do produto', { required: true, max: 100 })
+  const description = cleanText(body.description, 'a descrição', { max: 300 })
+  const category = cleanText(body.category, 'a categoria', { required: true, max: 20 })
+  assert(productCategories.has(category), 400, 'Escolha uma categoria válida.')
+  const price = Number(body.price)
+  assert(Number.isFinite(price) && price >= 0.01 && price <= 10000, 400, 'Informe um preço entre R$ 0,01 e R$ 10.000,00.')
+  return {
+    id: randomUUID(),
+    category,
+    name,
+    description,
+    price_cents: Math.round(price * 100),
+    active: true,
+    created_at: new Date().toISOString(),
+  }
+}
+
+function publicProduct(product) {
+  return {
+    id: product.id,
+    category: product.category,
+    name: product.name,
+    description: product.description,
+    price: Number(product.price_cents) / 100,
   }
 }
 
@@ -267,50 +236,42 @@ function iso(date) {
   return date.toISOString()
 }
 
-function reportAggregate(db, start, end) {
-  return db.prepare(`
-    SELECT
-      COUNT(*) AS order_count,
-      SUM(CASE WHEN payment_status = 'paid' THEN 1 ELSE 0 END) AS paid_count,
-      SUM(CASE WHEN payment_status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
-      SUM(CASE WHEN payment_status = 'paid' THEN total_cents ELSE 0 END) AS revenue_cents
-    FROM orders
-    WHERE status <> 'cancelled' AND created_at >= ? AND created_at < ?
-  `).get(iso(start), iso(end))
-}
-
-function createReport(db, period, dateText) {
+async function createReport(store, period, dateText) {
   const { start, end, previousStart, previousEnd } = reportRange(period, dateText)
-  const current = reportAggregate(db, start, end)
-  const previous = reportAggregate(db, previousStart, previousEnd)
-  const sales = db.prepare(`
-    SELECT date(created_at, 'localtime') AS day,
-      SUM(CASE WHEN payment_status = 'paid' THEN total_cents ELSE 0 END) AS revenue_cents,
-      COUNT(*) AS order_count,
-      SUM(CASE WHEN payment_status = 'paid' THEN 1 ELSE 0 END) AS paid_count
-    FROM orders
-    WHERE status <> 'cancelled' AND created_at >= ? AND created_at < ?
-    GROUP BY date(created_at, 'localtime') ORDER BY day
-  `).all(iso(start), iso(end))
-  const paymentMethods = db.prepare(`
-    SELECT payment_method, COUNT(*) AS order_count, SUM(total_cents) AS revenue_cents
-    FROM orders
-    WHERE status <> 'cancelled' AND payment_status = 'paid' AND created_at >= ? AND created_at < ?
-    GROUP BY payment_method
-  `).all(iso(start), iso(end))
-  const details = orderRows(db, `
-    WHERE o.status <> 'cancelled' AND o.created_at >= ? AND o.created_at < ?
-  `, [iso(start), iso(end)])
-  const normalize = (row) => ({
-    orders: row.order_count || 0,
-    paid: row.paid_count || 0,
-    pending: row.pending_count || 0,
-    revenueCents: row.revenue_cents || 0,
-    averageTicketCents: row.paid_count ? Math.round(row.revenue_cents / row.paid_count) : 0,
-  })
-  const now = normalize(current)
-  const before = normalize(previous)
+  const [details, previousDetails] = await Promise.all([
+    store.listOrders({ from: iso(start), to: iso(end), excludeCancelled: true }),
+    store.listOrders({ from: iso(previousStart), to: iso(previousEnd), excludeCancelled: true }, false),
+  ])
+  const aggregate = (orders) => {
+    const paid = orders.filter((order) => order.paymentStatus === 'paid')
+    const revenueCents = paid.reduce((sum, order) => sum + order.totalCents, 0)
+    return {
+      orders: orders.length,
+      paid: paid.length,
+      pending: orders.length - paid.length,
+      revenueCents,
+      averageTicketCents: paid.length ? Math.round(revenueCents / paid.length) : 0,
+    }
+  }
+  const now = aggregate(details)
+  const before = aggregate(previousDetails)
   const variation = (value, oldValue) => oldValue === 0 ? null : Math.round(((value - oldValue) / oldValue) * 10000) / 100
+  const salesByDay = new Map()
+  const methods = new Map()
+  for (const order of details) {
+    const day = new Date(order.createdAt).toLocaleDateString('sv-SE', { timeZone: process.env.BUSINESS_TIME_ZONE || 'America/Sao_Paulo' })
+    const daily = salesByDay.get(day) || { day, revenue_cents: 0, order_count: 0, paid_count: 0 }
+    daily.order_count += 1
+    if (order.paymentStatus === 'paid') {
+      daily.paid_count += 1
+      daily.revenue_cents += order.totalCents
+      const method = methods.get(order.paymentMethod) || { payment_method: order.paymentMethod, order_count: 0, revenue_cents: 0 }
+      method.order_count += 1
+      method.revenue_cents += order.totalCents
+      methods.set(order.paymentMethod, method)
+    }
+    salesByDay.set(day, daily)
+  }
   return {
     period,
     from: start.toISOString(),
@@ -321,8 +282,8 @@ function createReport(db, period, dateText) {
       revenuePercent: variation(now.revenueCents, before.revenueCents),
       ordersPercent: variation(now.orders, before.orders),
     },
-    salesByDay: sales,
-    paymentMethods: paymentMethods.map((method) => ({
+    salesByDay: [...salesByDay.values()].sort((left, right) => left.day.localeCompare(right.day)),
+    paymentMethods: [...methods.values()].map((method) => ({
       ...method,
       label: paymentLabels[method.payment_method],
     })),
@@ -330,9 +291,9 @@ function createReport(db, period, dateText) {
   }
 }
 
-function setSessionCookie(req, res, token, maxAgeSeconds, secure) {
+function setSessionCookie(req, res, token, maxAgeSeconds, secure, cookieName = SESSION_COOKIE) {
   const secureFlag = secure ? '; Secure' : ''
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}${secureFlag}`)
+  res.setHeader('Set-Cookie', `${cookieName}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}${secureFlag}`)
 }
 
 function ensureSameOrigin(req) {
@@ -347,17 +308,24 @@ function ensureSameOrigin(req) {
   assert(requestOrigin.host === req.headers.host, 403, 'Origem da solicitação não autorizada.')
 }
 
-function createApi({ db, sessionSecret, secureCookies, dummyPasswordHash }) {
+async function persistOrderChange(operation) {
+  try {
+    await operation()
+  } catch (error) {
+    if (error.code === 'P0001') throw new HttpError(409, error.message)
+    throw error
+  }
+}
+
+function createApi({ store, sessionSecret, secureCookies, dummyPasswordHash }) {
   const getSessionUser = (req) => {
-    const token = parseCookie(req, SESSION_COOKIE)
-    if (!token) return null
-    const session = db.prepare(`
-      SELECT s.token_hash, s.user_id, u.username, u.role
-      FROM sessions s JOIN users u ON u.id = s.user_id
-      WHERE s.token_hash = ? AND s.expires_at > ?
-    `).get(hashToken(token), new Date().toISOString())
-    if (!session) return null
-    return { id: session.user_id, username: session.username, role: session.role }
+    const staffToken = parseCookie(req, SESSION_COOKIE)
+    const customerToken = parseCookie(req, CUSTOMER_SESSION_COOKIE)
+    return store.findSession(
+      staffToken ? hashToken(staffToken) : null,
+      customerToken ? hashToken(customerToken) : null,
+      new Date().toISOString(),
+    )
   }
   const requireRole = (user, role) => {
     assert(user, 401, 'Faça login para continuar.')
@@ -373,43 +341,120 @@ function createApi({ db, sessionSecret, secureCookies, dummyPasswordHash }) {
     const mutate = !['GET', 'HEAD', 'OPTIONS'].includes(method)
     if (mutate) ensureSameOrigin(req)
 
-    if (method === 'POST' && pathname === '/api/orders') {
-      const body = validateOrder(await readJson(req))
-      const orderId = randomUUID()
-      const code = createOrderCode(db)
+    if (method === 'POST' && pathname === '/api/customers') {
+      const body = await readJson(req)
+      const fullName = cleanText(body.name, 'seu nome', { required: true, max: 100 })
+      const email = cleanText(body.email, 'um e-mail válido', { required: true, max: 254 }).toLowerCase()
+      assert(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 400, 'Informe um e-mail válido.')
+      const password = passwordValue(body.password)
+      assert(password.length >= 12, 400, 'A senha deve ter ao menos 12 caracteres.')
       const createdAt = new Date().toISOString()
-      transaction(db, () => {
-        db.prepare(`
-          INSERT INTO orders (
-            id, code, customer_name, customer_phone, fulfillment, street, street_number,
-            neighborhood, complement, reference, payment_method, total_cents, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          orderId, code, body.customerName, body.customerPhone, body.fulfillment,
-          body.address.street, body.address.number, body.address.neighborhood,
-          body.address.complement, body.address.reference, body.paymentMethod,
-          body.totalCents, createdAt,
-        )
-        const insertItem = db.prepare(`
-          INSERT INTO order_items (order_id, product_id, product_name, unit_price_cents, quantity)
-          VALUES (?, ?, ?, ?, ?)
-        `)
-        for (const item of body.items) insertItem.run(orderId, item.id, item.name, item.unitPriceCents, item.quantity)
-        db.prepare(`
-          INSERT INTO payment_events (order_id, from_status, to_status, payment_method, changed_by, created_at)
-          VALUES (?, 'none', 'pending', ?, NULL, ?)
-        `).run(orderId, body.paymentMethod, createdAt)
-        db.prepare(`
-          INSERT INTO order_events (order_id, from_status, to_status, changed_by, created_at)
-          VALUES (?, 'none', 'pending', NULL, ?)
-        `).run(orderId, createdAt)
+      const customer = {
+        ...(store.usesSupabaseAuth ? {} : {
+          id: randomUUID(),
+          password_hash: await hashPassword(password),
+        }),
+        full_name: fullName,
+        email,
+        created_at: createdAt,
+      }
+      const token = store.usesSupabaseAuth ? null : randomBytes(32).toString('base64url')
+      const expiresAt = store.usesSupabaseAuth ? null : new Date(Date.now() + SESSION_DURATION_MS).toISOString()
+      try {
+        const registered = await store.registerCustomer(customer, token ? {
+          token_hash: hashToken(token),
+          expires_at: expiresAt,
+        } : null, {
+          password,
+          emailRedirectTo: req.headers.origin ? new URL(req.headers.origin).origin : undefined,
+        })
+        if (registered?.confirmationRequired) {
+          return json(res, 201, { confirmationRequired: true, email })
+        }
+      } catch (error) {
+        if (isUniqueConstraint(error)) throw new HttpError(409, 'Este e-mail já está cadastrado ou reservado para outra conta.')
+        if (error.code === 'email_confirmation_disabled') {
+          throw new HttpError(503, 'Ative “Confirm email” nas configurações de autenticação por e-mail do Supabase.', error.code)
+        }
+        if (error.code === 'email_address_invalid') throw new HttpError(400, 'Informe um e-mail válido.')
+        if (error.code === 'weak_password') throw new HttpError(400, 'A senha não atende aos requisitos do Supabase.')
+        if (error.code === 'over_email_send_rate_limit') throw new HttpError(429, 'Muitos e-mails de confirmação. Aguarde antes de tentar novamente.')
+        if (error.code === 'signup_disabled' || error.code === 'email_provider_disabled') {
+          throw new HttpError(503, 'O cadastro por e-mail está desativado nas configurações do Supabase.', error.code)
+        }
+        throw error
+      }
+      const registered = await store.findAccount(email)
+      setSessionCookie(req, res, token, SESSION_DURATION_MS / 1000, secureCookies, CUSTOMER_SESSION_COOKIE)
+      res.setHeader('Set-Cookie', [
+        res.getHeader('Set-Cookie'),
+        `${SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureCookies ? '; Secure' : ''}`,
+      ])
+      return json(res, 201, {
+        user: safeUser(registered),
+        expiresAt,
       })
-      return json(res, 201, { order: orderRows(db, 'WHERE o.id = ?', [orderId])[0] })
+    }
+
+    if (method === 'POST' && pathname === '/api/customers/resend-confirmation') {
+      assert(typeof store.resendCustomerConfirmation === 'function', 404, 'Rota não encontrada.')
+      const body = await readJson(req)
+      const email = cleanText(body.email, 'um e-mail válido', { required: true, max: 254 }).toLowerCase()
+      assert(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 400, 'Informe um e-mail válido.')
+      try {
+        await store.resendCustomerConfirmation(
+          email,
+          req.headers.origin ? new URL(req.headers.origin).origin : undefined,
+        )
+      } catch (error) {
+        if (error.code === 'over_email_send_rate_limit') {
+          throw new HttpError(429, 'Muitos e-mails de confirmação. Aguarde antes de tentar novamente.')
+        }
+        throw error
+      }
+      return json(res, 200, { message: 'Se este e-mail precisar de confirmação, enviaremos um novo link.' })
+    }
+
+    if (method === 'GET' && pathname === '/api/products') {
+      return json(res, 200, { products: (await store.listProducts()).map(publicProduct) })
+    }
+
+    if (method === 'POST' && pathname === '/api/orders') {
+      const customer = await getSessionUser(req)
+      requireRole(customer, 'customer')
+      const body = await validateOrder(await readJson(req), customer.full_name, store)
+      const orderId = randomUUID()
+      const code = createOrderCode()
+      const createdAt = new Date().toISOString()
+      const order = {
+        id: orderId,
+        code,
+        customer_id: customer.id,
+        customer_name: body.customerName,
+        customer_phone: body.customerPhone,
+        fulfillment: body.fulfillment,
+        street: body.address.street,
+        street_number: body.address.number,
+        neighborhood: body.address.neighborhood,
+        complement: body.address.complement,
+        reference: body.address.reference,
+        payment_method: body.paymentMethod,
+        total_cents: body.totalCents,
+        created_at: createdAt,
+      }
+      const items = body.items.map((item) => ({
+        product_id: item.id,
+        product_name: item.name,
+        unit_price_cents: item.unitPriceCents,
+        quantity: item.quantity,
+      }))
+      await store.createOrder(order, items)
+      return json(res, 201, { order: await store.getOrder(orderId) })
     }
 
     if (method === 'POST' && pathname === '/api/session') {
       const body = await readJson(req)
-      const username = cleanText(body.username, 'o identificador', { required: true, max: 120 })
+      const username = cleanText(body.username, 'o identificador', { required: true, max: 254 })
       const password = passwordValue(body.password)
       const ip = req.socket.remoteAddress || 'unknown'
       const identities = [
@@ -417,79 +462,145 @@ function createApi({ db, sessionSecret, secureCookies, dummyPasswordHash }) {
         { hash: loginIdentity('network', '', ip, sessionSecret), limit: NETWORK_MAX_FAILURES },
       ]
       const now = Date.now()
-      const getAttempts = db.prepare('SELECT failures, window_started_at FROM login_attempts WHERE identity_hash = ?')
+      const attemptsByHash = await store.getLoginAttempts(identities.map((identity) => identity.hash))
       const previousAttempts = identities.map((identity) => ({
         ...identity,
-        attempts: getAttempts.get(identity.hash),
+        attempts: attemptsByHash.get(identity.hash),
       }))
       if (previousAttempts.some(({ attempts, limit }) => attempts && now - attempts.window_started_at < LOGIN_WINDOW_MS && attempts.failures >= limit)) {
         throw new HttpError(429, 'Muitas tentativas. Aguarde 15 minutos e tente novamente.')
       }
-      const account = db.prepare('SELECT id, username, password_hash, role FROM users WHERE username = ? COLLATE NOCASE').get(username)
-      const valid = await verifyPassword(password, account?.password_hash || dummyPasswordHash)
-      if (!valid) {
-        const recordFailure = db.prepare(`
-          INSERT INTO login_attempts (identity_hash, failures, window_started_at) VALUES (?, ?, ?)
-          ON CONFLICT(identity_hash) DO UPDATE SET failures = excluded.failures, window_started_at = excluded.window_started_at
-        `)
-        for (const { hash, attempts } of previousAttempts) {
-          const inWindow = attempts && now - attempts.window_started_at < LOGIN_WINDOW_MS
-          recordFailure.run(hash, inWindow ? attempts.failures + 1 : 1, inWindow ? attempts.window_started_at : now)
+      const staff = await store.findStaffByUsername(username)
+      let account = null
+      if (staff) {
+        if (await verifyPassword(password, staff.password_hash || dummyPasswordHash)) {
+          account = { ...staff, full_name: null, email: null }
         }
+      } else if (store.authenticateCustomer) {
+        try {
+          account = await store.authenticateCustomer(username, password)
+        } catch (error) {
+          if (error.code === 'email_not_confirmed') {
+            throw new HttpError(403, 'Confirme seu e-mail antes de entrar. Você pode solicitar outro link abaixo.', error.code)
+          }
+          if (error.code === 'over_request_rate_limit' || error.status === 429) {
+            throw new HttpError(429, 'Muitas tentativas. Aguarde e tente novamente.')
+          }
+          throw error
+        }
+      } else {
+        const localAccount = await store.findAccount(username)
+        if (await verifyPassword(password, localAccount?.password_hash || dummyPasswordHash)) {
+          account = localAccount
+        }
+      }
+      if (!account) {
+        const failures = previousAttempts.map(({ hash, attempts }) => {
+          const inWindow = attempts && now - attempts.window_started_at < LOGIN_WINDOW_MS
+          return {
+            identity_hash: hash,
+            failures: inWindow ? attempts.failures + 1 : 1,
+            window_started_at: inWindow ? attempts.window_started_at : now,
+          }
+        })
+        await store.recordLoginAttempts(failures)
         throw new HttpError(401, 'Identificador ou senha inválidos.')
       }
-      const clearAttempts = db.prepare('DELETE FROM login_attempts WHERE identity_hash = ?')
-      for (const { hash } of identities) clearAttempts.run(hash)
+      await store.clearLoginAttempts(identities.map((identity) => identity.hash))
       const token = randomBytes(32).toString('base64url')
       const expiresAt = new Date(Date.now() + SESSION_DURATION_MS).toISOString()
-      db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)').run(hashToken(token), account.id, expiresAt)
-      setSessionCookie(req, res, token, SESSION_DURATION_MS / 1000, secureCookies)
+      const customer = account.role === 'customer'
+      await store.createSession({
+        token_hash: hashToken(token),
+        user_id: account.id,
+        customer_id: account.id,
+        expires_at: expiresAt,
+      }, customer)
+      setSessionCookie(req, res, token, SESSION_DURATION_MS / 1000, secureCookies, customer ? CUSTOMER_SESSION_COOKIE : SESSION_COOKIE)
+      const previousSessionCookie = customer ? SESSION_COOKIE : CUSTOMER_SESSION_COOKIE
+      res.setHeader('Set-Cookie', [
+        res.getHeader('Set-Cookie'),
+        `${previousSessionCookie}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureCookies ? '; Secure' : ''}`,
+      ])
       return json(res, 200, { user: safeUser(account), expiresAt })
     }
 
     if (method === 'GET' && pathname === '/api/session') {
-      const user = getSessionUser(req)
+      const user = await getSessionUser(req)
       return json(res, 200, { user: user ? safeUser(user) : null })
     }
 
     if (method === 'DELETE' && pathname === '/api/session') {
       const token = parseCookie(req, SESSION_COOKIE)
-      if (token) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token))
+      if (token) await store.deleteSession(hashToken(token))
+      const customerToken = parseCookie(req, CUSTOMER_SESSION_COOKIE)
+      if (customerToken) await store.deleteSession(hashToken(customerToken), true)
       setSessionCookie(req, res, '', 0, secureCookies)
+      res.setHeader('Set-Cookie', [
+        res.getHeader('Set-Cookie'),
+        `${CUSTOMER_SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureCookies ? '; Secure' : ''}`,
+      ])
       return json(res, 200, { ok: true })
     }
 
-    const user = getSessionUser(req)
+    const user = await getSessionUser(req)
+
+    if (method === 'GET' && pathname === '/api/customer/orders') {
+      requireRole(user, 'customer')
+      return json(res, 200, {
+        orders: await store.listOrders({ customerId: user.id }),
+      })
+    }
+
+    if (method === 'GET' && pathname === '/api/admin/products') {
+      requireRole(user, 'admin')
+      return json(res, 200, { products: (await store.listProducts()).map(publicProduct) })
+    }
+
+    if (method === 'POST' && pathname === '/api/admin/products') {
+      requireRole(user, 'admin')
+      const product = validateNewProduct(await readJson(req))
+      const created = await store.createProduct(product)
+      return json(res, 201, { product: publicProduct(created) })
+    }
+
+    const adminProductMatch = pathname.match(/^\/api\/admin\/products\/([A-Za-z0-9-]+)$/)
+    if (adminProductMatch && method === 'DELETE') {
+      requireRole(user, 'admin')
+      const removed = await store.deactivateProduct(adminProductMatch[1])
+      assert(removed, 404, 'Produto não encontrado ou já removido.')
+      return json(res, 200, { ok: true })
+    }
 
     if (method === 'GET' && pathname === '/api/admin/orders') {
       requireRole(user, 'admin')
-      return json(res, 200, { orders: orderRows(db) })
+      return json(res, 200, { orders: await store.listOrders() })
     }
 
     if (method === 'GET' && pathname === '/api/admin/couriers') {
       requireRole(user, 'admin')
-      const couriers = db.prepare(`
-        SELECT u.id, u.username, u.created_at,
-          SUM(CASE WHEN o.status NOT IN ('completed', 'cancelled') THEN 1 ELSE 0 END) AS active_orders
-        FROM users u LEFT JOIN orders o ON o.assigned_courier_id = u.id
-        WHERE u.role = 'courier' GROUP BY u.id ORDER BY u.created_at
-      `).all()
+      const couriers = await store.listCouriers()
       return json(res, 200, { couriers })
     }
 
     if (method === 'POST' && pathname === '/api/admin/couriers') {
       requireRole(user, 'admin')
       const body = await readJson(req)
-      const username = cleanText(body.username, 'o identificador do entregador', { required: true, max: 120 })
+      const username = cleanText(body.username, 'o identificador do entregador', { required: true, max: 120 }).toLowerCase()
       const password = passwordValue(body.password)
       assert(password.length >= 12, 400, 'A senha do entregador deve ter ao menos 12 caracteres.')
       const id = randomUUID()
       const passwordHash = await hashPassword(password)
       try {
-        db.prepare('INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)')
-          .run(id, username, passwordHash, 'courier', new Date().toISOString())
+        await store.createUser({
+          id,
+          username,
+          password_hash: passwordHash,
+          role: 'courier',
+          created_at: new Date().toISOString(),
+        })
       } catch (error) {
-        if (String(error.code).startsWith('SQLITE_CONSTRAINT')) throw new HttpError(409, 'Este identificador já está cadastrado.')
+        if (isUniqueConstraint(error)) throw new HttpError(409, 'Este identificador já está cadastrado.')
         throw error
       }
       return json(res, 201, { courier: safeUser({ id, username, role: 'courier' }) })
@@ -501,14 +612,11 @@ function createApi({ db, sessionSecret, secureCookies, dummyPasswordHash }) {
       const currentPassword = passwordValue(body.currentPassword)
       const newPassword = passwordValue(body.newPassword)
       assert(newPassword.length >= 12, 400, 'A nova senha deve ter ao menos 12 caracteres.')
-      const account = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(user.id)
+      const account = await store.findUser(user.id)
       assert(await verifyPassword(currentPassword, account.password_hash), 401, 'A senha atual está incorreta.')
       const passwordHash = await hashPassword(newPassword)
       const currentTokenHash = hashToken(parseCookie(req, SESSION_COOKIE))
-      transaction(db, () => {
-        db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, user.id)
-        db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').run(user.id, currentTokenHash)
-      })
+      await store.rotateAdminPassword(user.id, passwordHash, currentTokenHash)
       return json(res, 200, { ok: true })
     }
 
@@ -517,7 +625,7 @@ function createApi({ db, sessionSecret, secureCookies, dummyPasswordHash }) {
       requireRole(user, 'admin')
       const period = url.searchParams.get('period') || 'day'
       const date = url.searchParams.get('date') || new Date().toLocaleDateString('sv-SE')
-      return json(res, 200, createReport(db, period, date))
+      return json(res, 200, await createReport(store, period, date))
     }
 
     const adminOrderMatch = pathname.match(/^\/api\/admin\/orders\/([^/]+)\/(payment|status|courier)$/)
@@ -525,54 +633,35 @@ function createApi({ db, sessionSecret, secureCookies, dummyPasswordHash }) {
       requireRole(user, 'admin')
       const [, orderId, action] = adminOrderMatch
       const body = await readJson(req)
-      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId)
+      const order = await store.findOrderRecord(orderId)
       assert(order, 404, 'Pedido não encontrado.')
       const now = new Date().toISOString()
       if (action === 'payment') {
         assert(order.status !== 'cancelled', 409, 'Pedidos cancelados não podem receber confirmação de pagamento.')
         assert(order.payment_status === 'pending', 409, 'Este pedido não está pendente de pagamento.')
-        transaction(db, () => {
-          db.prepare("UPDATE orders SET payment_status = 'paid', paid_at = ?, paid_by = ? WHERE id = ?")
-            .run(now, user.id, orderId)
-          db.prepare(`
-            INSERT INTO payment_events (order_id, from_status, to_status, payment_method, changed_by, created_at)
-            VALUES (?, ?, 'paid', ?, ?, ?)
-          `).run(orderId, order.payment_status, order.payment_method, user.id, now)
-        })
+        await persistOrderChange(() => store.markPaid(orderId, user.id, now))
       } else if (action === 'status') {
         assert(statusTransitions[order.status]?.has(body.status), 409, 'Esta mudança de andamento não é permitida.')
         if (body.status === 'out_for_delivery') {
           assert(order.fulfillment === 'delivery' && order.assigned_courier_id, 409, 'Atribua um entregador antes de iniciar a rota.')
         }
-        transaction(db, () => {
-          db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(body.status, orderId)
-          db.prepare(`
-            INSERT INTO order_events (order_id, from_status, to_status, changed_by, created_at)
-            VALUES (?, ?, ?, ?, ?)
-          `).run(orderId, order.status, body.status, user.id, now)
-        })
+        await persistOrderChange(() => store.changeStatus(orderId, body.status, user.id, now))
       } else {
         if (body.assignedCourierId) {
-          const courier = db.prepare("SELECT id FROM users WHERE id = ? AND role = 'courier'").get(body.assignedCourierId)
+          const courier = await store.findCourier(body.assignedCourierId)
           assert(courier, 400, 'Entregador inválido.')
           assert(order.fulfillment === 'delivery', 409, 'Pedidos para retirada não podem ser atribuídos a entregadores.')
           assert(!['completed', 'cancelled'].includes(order.status), 409, 'Este pedido não está mais ativo.')
         }
-        assert(!body.courierPaymentAuthorized || (body.assignedCourierId && order.payment_status === 'pending' && order.fulfillment === 'delivery'), 400, 'Atribua um entregador a um pedido pendente antes de autorizar a cobrança.')
-        transaction(db, () => {
-          db.prepare('UPDATE orders SET assigned_courier_id = ?, courier_payment_authorized = ? WHERE id = ?')
-            .run(body.assignedCourierId || null, body.courierPaymentAuthorized ? 1 : 0, orderId)
-        })
+        await store.assignCourier(orderId, body.assignedCourierId || null)
       }
-      return json(res, 200, { order: orderRows(db, 'WHERE o.id = ?', [orderId])[0] })
+      return json(res, 200, { order: await store.getOrder(orderId) })
     }
 
     if (method === 'GET' && pathname === '/api/courier/orders') {
       requireRole(user, 'courier')
       return json(res, 200, {
-        orders: orderRows(db, `
-          WHERE o.assigned_courier_id = ? AND o.status NOT IN ('completed', 'cancelled')
-        `, [user.id]),
+        orders: await store.listOrders({ courierId: user.id, activeOnly: true }),
       })
     }
 
@@ -580,7 +669,7 @@ function createApi({ db, sessionSecret, secureCookies, dummyPasswordHash }) {
     if (courierOrderMatch && method === 'PATCH') {
       requireRole(user, 'courier')
       const [, orderId, action] = courierOrderMatch
-      const order = db.prepare('SELECT * FROM orders WHERE id = ? AND assigned_courier_id = ?').get(orderId, user.id)
+      const order = await store.findOrderRecord(orderId, user.id)
       assert(order, 404, 'Entrega não encontrada.')
       assert(!['completed', 'cancelled'].includes(order.status), 409, 'Esta entrega já foi encerrada.')
       const body = await readJson(req)
@@ -588,44 +677,36 @@ function createApi({ db, sessionSecret, secureCookies, dummyPasswordHash }) {
       if (action === 'status') {
         const allowed = order.status === 'ready' ? 'out_for_delivery' : order.status === 'out_for_delivery' ? 'completed' : ''
         assert(body.status === allowed, 409, 'Esta mudança de andamento não é permitida para o entregador.')
-        transaction(db, () => {
-          db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(body.status, orderId)
-          db.prepare(`
-            INSERT INTO order_events (order_id, from_status, to_status, changed_by, created_at)
-            VALUES (?, ?, ?, ?, ?)
-          `).run(orderId, order.status, body.status, user.id, now)
-        })
+        await persistOrderChange(() => store.changeStatus(orderId, body.status, user.id, now))
       } else {
         assert(order.status === 'out_for_delivery', 409, 'Confirme o recebimento somente durante a entrega.')
-        assert(order.courier_payment_authorized === 1, 403, 'O administrador ainda não autorizou esta cobrança.')
         assert(order.payment_status === 'pending', 409, 'Este pedido não está pendente de pagamento.')
-        transaction(db, () => {
-          db.prepare("UPDATE orders SET payment_status = 'paid', paid_at = ?, paid_by = ? WHERE id = ?")
-            .run(now, user.id, orderId)
-          db.prepare(`
-            INSERT INTO payment_events (order_id, from_status, to_status, payment_method, changed_by, created_at)
-            VALUES (?, ?, 'paid', ?, ?, ?)
-          `).run(orderId, order.payment_status, order.payment_method, user.id, now)
-        })
+        await persistOrderChange(() => store.markPaid(orderId, user.id, now))
       }
-      return json(res, 200, { order: orderRows(db, 'WHERE o.id = ?', [orderId])[0] })
+      return json(res, 200, { order: await store.getOrder(orderId) })
     }
 
     throw new HttpError(404, 'Rota não encontrada.')
   }
 }
 
-async function seedAccount(db, { username, password, role }) {
+async function seedAccount(store, { username, password, role }) {
   if (!username && !password) return
   assert(username && password, 500, `Configure o identificador e a senha da conta ${role} no ambiente do servidor.`)
   assert(password.length >= 8, 500, `A senha da conta ${role} deve ter ao menos 8 caracteres.`)
-  const existing = db.prepare('SELECT id, role FROM users WHERE username = ? COLLATE NOCASE').get(username)
+  username = username.toLowerCase()
+  const existing = await store.findStaffByUsername(username)
   if (existing) {
     assert(existing.role === role, 500, 'Os identificadores iniciais de administrador e entregador devem ser diferentes.')
     return
   }
-  db.prepare('INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)')
-    .run(randomUUID(), username, await hashPassword(password), role, new Date().toISOString())
+  await store.createUser({
+    id: randomUUID(),
+    username,
+    password_hash: await hashPassword(password),
+    role,
+    created_at: new Date().toISOString(),
+  })
 }
 
 function staticFile(req, res, pathname, distPath) {
@@ -650,26 +731,40 @@ export async function createApplication(options = {}) {
   assert(env.SESSION_SECRET?.length >= 32, 500, 'Configure SESSION_SECRET com pelo menos 32 caracteres no ambiente do servidor.')
   assert(env.ADMIN_LOGIN.toLowerCase() !== env.COURIER_LOGIN.toLowerCase(), 500, 'Use identificadores diferentes para administrador e entregador.')
   process.env.TZ = env.BUSINESS_TIME_ZONE || 'America/Sao_Paulo'
-  const db = openDatabase(options.dbPath || env.DATABASE_PATH || 'data/kidogao.sqlite')
-  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(new Date().toISOString())
+  let store = options.store
+  if (!store && options.dbPath) {
+    store = createSqliteStore(openDatabase(options.dbPath))
+  } else if (!store) {
+    const supabaseUrl = env.SUPABASE_URL
+    const supabaseKey = env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SECRET_KEY
+    assert(supabaseUrl, 500, 'Configure SUPABASE_URL no ambiente do servidor.')
+    assert(supabaseKey, 500, 'Configure SUPABASE_SERVICE_ROLE_KEY no ambiente do servidor.')
+    const createAuthClient = () => createClient(supabaseUrl, supabaseKey, {
+      auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false },
+    })
+    const client = createAuthClient()
+    store = createSupabaseStore(client, createAuthClient)
+  }
   try {
-    await seedAccount(db, {
+    await store.cleanupExpiredSessions(new Date().toISOString())
+    if (store.seedProducts) await store.seedProducts(initialProducts)
+    await seedAccount(store, {
       username: env.ADMIN_LOGIN,
       password: env.ADMIN_PASSWORD,
       role: 'admin',
     })
-    await seedAccount(db, {
+    await seedAccount(store, {
       username: env.COURIER_LOGIN,
       password: env.COURIER_PASSWORD,
       role: 'courier',
     })
   } catch (error) {
-    db.close()
+    await store.close()
     throw error
   }
   const sessionSecret = env.SESSION_SECRET
   const api = createApi({
-    db,
+    store,
     sessionSecret,
     secureCookies: env.NODE_ENV === 'production',
     dummyPasswordHash: await hashPassword(randomBytes(24).toString('hex')),
@@ -726,19 +821,22 @@ export async function createApplication(options = {}) {
     } catch (error) {
       const status = error instanceof HttpError ? error.status : 500
       if (status >= 500) console.error(error)
-      if (!res.headersSent) json(res, status, { error: status >= 500 ? 'Erro interno do servidor.' : error.message })
+      if (!res.headersSent) json(res, status, {
+        error: error instanceof HttpError ? error.message : 'Erro interno do servidor.',
+        ...(error instanceof HttpError && error.code ? { code: error.code } : {}),
+      })
       else res.end()
     }
   })
   return {
-    db,
+    store,
     server,
     async close() {
       await new Promise((resolveClose, reject) => {
         server.close((error) => error ? reject(error) : resolveClose())
       })
       if (vite) await vite.close()
-      db.close()
+      await store.close()
     },
   }
 }
